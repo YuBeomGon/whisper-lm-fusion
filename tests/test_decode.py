@@ -10,6 +10,7 @@ from whisper_lm_fusion._decode import (
     decide_cut,
     frame_energy,
     select_hypothesis,
+    should_fallback,
 )
 from whisper_lm_fusion.config import DecodeOptions
 
@@ -92,40 +93,40 @@ def test_advance_seek_default_full_window_when_no_timestamps():
     assert seek == window  # full window advance
 
 
-def test_select_hypothesis_can_prefer_longer_within_margin():
-    opts = DecodeOptions(
-        selection_policy="longer_within_margin",
-        score_margin=0.15,
-        min_length_ratio_for_longer=1.2,
-    )
-    scores = [-0.20, -0.30]
-    seqs = [[1], [2, 3, 4]]
-    texts = {(1,): "짧음", (2, 3, 4): "더 긴 정상 문장"}
-    hyp = select_hypothesis(scores, seqs, lambda ids: texts[tuple(ids)], opts)
-    assert hyp.text == "더 긴 정상 문장"
-
-
-def test_no_speech_joint_gate_drops_bad_hypothesis():
-    opts = DecodeOptions(no_speech_threshold=0.5, no_speech_logprob_threshold=-0.8)
+def test_select_hypothesis_never_drops_text_on_high_no_speech():
+    # The best decoder never drops text: a high no_speech_prob is only a
+    # confidence signal, not an emission gate.
+    opts = DecodeOptions(no_speech_threshold=0.5)
     hyp = select_hypothesis(
         [-1.2],
         [[1, 2]],
-        lambda ids: "hallucinated text",
+        lambda ids: "kept text",
         opts,
         no_speech_prob=0.9,
     )
-    assert hyp.text == ""
-    assert hyp.dropped_no_speech is True
+    assert hyp.text == "kept text"
 
 
-def test_token_mbr_chooses_medoid_candidate():
-    opts = DecodeOptions(selection_policy="token_mbr")
-    scores = [-0.1, -0.2, -0.3]
-    seqs = [[1, 2, 3], [1, 2, 4], [9, 9, 9]]
-    texts = {
-        (1, 2, 3): "가 나 다",
-        (1, 2, 4): "가 나 라",
-        (9, 9, 9): "전혀 다름",
-    }
-    hyp = select_hypothesis(scores, seqs, lambda ids: texts[tuple(ids)], opts)
-    assert hyp.token_ids in ([1, 2, 3], [1, 2, 4])
+def test_should_fallback_fires_on_low_logprob_and_low_no_speech():
+    opts = DecodeOptions(temperature_fallback=(0.2,), logprob_threshold=-1.0)
+    hyp = select_hypothesis([-1.5], [[1, 2]], lambda ids: "low conf", opts, no_speech_prob=0.0)
+    assert should_fallback(hyp, opts) is True
+
+
+def test_should_fallback_skipped_when_confident_and_clean():
+    opts = DecodeOptions(temperature_fallback=(0.2,), logprob_threshold=-1.0)
+    hyp = select_hypothesis([-0.2], [[1, 2]], lambda ids: "good text", opts, no_speech_prob=0.0)
+    assert should_fallback(hyp, opts) is False
+
+
+def test_should_fallback_rescued_by_high_no_speech():
+    # Low logprob but high no_speech => confident (likely silence) => no fallback.
+    opts = DecodeOptions(temperature_fallback=(0.2,), logprob_threshold=-1.0, no_speech_threshold=0.6)
+    hyp = select_hypothesis([-1.5], [[1, 2]], lambda ids: "quiet", opts, no_speech_prob=0.9)
+    assert should_fallback(hyp, opts) is False
+
+
+def test_should_fallback_disabled_with_empty_schedule():
+    opts = DecodeOptions(temperature_fallback=())
+    hyp = select_hypothesis([-5.0], [[1, 2]], lambda ids: "bad", opts, no_speech_prob=0.0)
+    assert should_fallback(hyp, opts) is False

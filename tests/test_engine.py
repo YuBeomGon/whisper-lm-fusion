@@ -147,7 +147,15 @@ def test_fusion_requires_supporting_backend():
 def test_temperature_fallback_adds_candidates_and_can_win():
     class FallbackBackend(FakeBackend):
         def generate(self, features, prompt, *, options, fusion):
-            self.calls.append({"prompt": prompt, "fusion": fusion, "temp": options.sampling_temperature})
+            self.calls.append(
+                {
+                    "prompt": prompt,
+                    "fusion": fusion,
+                    "temp": options.sampling_temperature,
+                    "beam_size": options.beam_size,
+                    "sampling_topk": options.sampling_topk,
+                }
+            )
             if len(self.calls) == 1:
                 return RawResult(sequences_ids=[[10]], scores=[-1.5], no_speech_prob=0.0)
             return RawResult(sequences_ids=[[20, 21]], scores=[-0.2], no_speech_prob=0.0)
@@ -157,15 +165,85 @@ def test_temperature_fallback_adds_candidates_and_can_win():
     result = eng.transcribe(
         np.ones(16000, dtype=np.float32),
         16000,
-        fallback_policy="low_logprob",
         temperature_fallback=(0.2,),
+        fallback_sampling_topk=0,
         return_nbest=True,
     )
     assert result.text == "w20 w21"
     assert len(backend.calls) == 2
+    # fallback rung decodes at beam_size=1 with sampling (best decoder's climb)
     assert backend.calls[1]["temp"] == 0.2
+    assert backend.calls[1]["beam_size"] == 1
+    assert backend.calls[1]["sampling_topk"] == 0
     assert result.nbest is not None
     assert result.nbest[0][1]["source"] == "temperature_fallback"
+
+
+def test_fallback_early_breaks_on_confident_clean_rung():
+    class ClimbBackend(FakeBackend):
+        def generate(self, features, prompt, *, options, fusion):
+            self.calls.append({"temp": options.sampling_temperature})
+            if len(self.calls) == 1:
+                return RawResult(sequences_ids=[[10]], scores=[-1.5], no_speech_prob=0.0)
+            # first fallback rung is already confident + clean => stop climbing
+            return RawResult(sequences_ids=[[20, 21]], scores=[-0.2], no_speech_prob=0.0)
+
+    backend = ClimbBackend([[[10]]])
+    eng = _engine(backend)
+    eng.transcribe(
+        np.ones(16000, dtype=np.float32), 16000, temperature_fallback=(0.2, 0.4, 0.6)
+    )
+    # base + one rung only; 0.4 / 0.6 never run
+    assert [c["temp"] for c in backend.calls] == [0.0, 0.2]
+
+
+def test_high_no_speech_does_not_drop_text():
+    class NoSpeechBackend(FakeBackend):
+        def generate(self, features, prompt, *, options, fusion):
+            self.calls.append({"prompt": prompt})
+            return RawResult(sequences_ids=[[100, 101]], scores=[-1.5], no_speech_prob=0.95)
+
+    backend = NoSpeechBackend([[[100, 101]]])
+    eng = _engine(backend)
+    # high no_speech makes the window "confident" => no fallback, and text is kept
+    result = eng.transcribe(np.ones(16000, dtype=np.float32), 16000)
+    assert result.text == "w100 w101"
+    assert len(backend.calls) == 1
+
+
+def test_align_tail_trim_hook_receives_sot_prompt_and_text_ids():
+    class AlignBackend(FakeBackend):
+        def __init__(self):
+            super().__init__([[[100, 101, _SPECIAL["<|0.00|>"]]]])
+            self.align_args = None
+
+        def generate(self, features, prompt, *, options, fusion):
+            self.calls.append({"prompt": prompt})
+            # low logprob => align trigger fires
+            return RawResult(
+                sequences_ids=[[100, 101, _SPECIAL["<|0.00|>"]]],
+                scores=[-1.5],
+                no_speech_prob=0.0,
+            )
+
+        def align_tail_trim(self, features, prompt, token_ids, *, options):
+            self.align_args = {"prompt": list(prompt), "token_ids": list(token_ids)}
+            return [100]  # trim to first token
+
+    backend = AlignBackend()
+    eng = _engine(backend)
+    result = eng.transcribe(
+        np.ones(16000, dtype=np.float32),
+        16000,
+        temperature_fallback=(),  # isolate the align path
+        align_tail_trim=True,
+    )
+    assert backend.align_args is not None
+    # SOT prompt (no <|startofprev|> context prefix), text ids stripped of timestamp
+    assert backend.align_args["prompt"][0] == _SPECIAL["<|startoftranscript|>"]
+    assert _SPECIAL["<|startofprev|>"] not in backend.align_args["prompt"]
+    assert backend.align_args["token_ids"] == [100, 101]  # timestamp id removed
+    assert result.text == "w100"
 
 
 def test_per_window_language_override_uses_detected_language():

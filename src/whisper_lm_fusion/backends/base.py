@@ -71,13 +71,18 @@ class Backend(ABC):
     def align_tail_trim(
         self,
         features: Any,
+        prompt: list[int],
         token_ids: list[int],
         *,
         options: DecodeOptions,
     ) -> list[int] | None:
         """Optional alignment-posterior tail trim hook.
 
-        Return a trimmed token list, or ``None`` to leave the hypothesis unchanged.
+        ``prompt`` is the per-window SOT sequence (language/task, no context
+        prefix) used as the alignment start sequence; ``token_ids`` are the
+        decoded *text* ids (special/timestamp ids already stripped).  Return a
+        trimmed text-id list, or ``None`` to leave the hypothesis unchanged.
+
         This is deliberately a hook because CT2/HF/other backends expose alignment
         differently.  The public config still lets a sweep toggle the algorithm;
         unsupported backends are safe no-ops.

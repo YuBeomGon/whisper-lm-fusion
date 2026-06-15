@@ -121,29 +121,30 @@ the library stays generic and free of heavy audio-decoding deps. See
 
 `transcribe()` accepts a `DecodeOptions` or keyword overrides:
 
+Defaults reproduce the verified self-evolve best decoder
+(`best_transcribe_phase3_013`); the `search`/`constraints` groups expose the full
+CTranslate2 `Whisper.generate` surface so a sweep can vary every knob.
+
 | group | params (defaults) |
 |---|---|
-| search | `beam_size=5`, `num_hypotheses=5`, `patience=2.0`, `sampling_temperature=0.0`, `sampling_topk=1`, `length_penalty=1.0`, `repetition_penalty=1.0`, `no_repeat_ngram_size=0`, `max_length=448` |
-| gates | `logprob_threshold=-1.0`, `no_speech_threshold=0.6`, `compression_ratio_threshold=2.4` |
+| search (full CT2 generate surface) | `beam_size=5`, `num_hypotheses=5`, `patience=2.0`, `length_penalty=1.0`, `repetition_penalty=1.0`, `no_repeat_ngram_size=0`, `max_length=448`, `sampling_topk=1`, `sampling_topp=1.0`, `sampling_temperature=0.0` |
 | constraints | `suppress_blank=True`, `suppress_tokens=(-1,)`, `max_initial_timestamp_index=50` |
-| segmentation | `window_seconds=30.0`, `timestamp_resolution=0.02`, `min_advance_seconds=20.0`, `silence_percentile=20.0`, `max_context_tokens=200` |
-| language | `language="ko"`, `task="transcribe"` |
-| policy | `selection_policy="axis_aware"`, `fallback_policy="off"`, `language_policy="fixed"`, `context_policy="confidence_gated"` — the self-evolve control surface; each switches internal logic. Full values/sub-knobs in [`pipeline_control_surface.md`](docs/research/pipeline_control_surface.md) |
+| gates | `logprob_threshold=-1.0`, `no_speech_threshold=0.6`, `compression_ratio_threshold=2.4` |
+| fallback | `temperature_fallback=(0.2,0.4,0.6)` (empty → off), `fallback_sampling_topk=0` — climb at `beam_size=1`, stop on first confident+clean rung |
+| language | `language="ko"`, `task="transcribe"`, `language_policy="per_window_confident"` (or `"fixed"`), `language_override_prob=0.7` |
+| segmentation | `window_seconds=30.0`, `timestamp_resolution=0.02`, `min_advance_seconds=20.0`, `silence_percentile=20.0` |
+| context | `context_policy="confidence_gated"` (or `"off"`), `max_context_tokens=200` |
+| align trim | `align_tail_trim=True`, `align_prob_floor=0.3`, `align_min_run=8`, `align_trigger_low_logprob=True`, `align_trigger_degenerate=True` |
+| script mask | `suppress_cjk_kana=True` — the one behavior added on top of the best decoder (Korean call-center: drop stray kana/CJK) |
 | fusion | `lm_enabled=False`, `alpha=None`, `topk=None` (None → engine defaults), `fusion_debug=False` |
-| output | `return_segments=False` |
+| output | `return_segments=False`, `return_scores=False`, `return_nbest=False` (diagnostics; do not affect decode) |
 
-Defaults follow the verified backbone in
-[`docs/research/decoding_strategy.md`](docs/research/decoding_strategy.md). The
-`search` and `constraints` knobs map 1:1 to CTranslate2's `Whisper.generate`; other
-backends map or ignore them. `sampling_temperature` is a single deterministic
-value; a faster-whisper-style temperature fallback ladder is implemented via
-`fallback_policy` + `temperature_fallback`, which re-decodes only gate-failing
-windows (see the `policy` row and
-[`docs/research/pipeline_control_surface.md`](docs/research/pipeline_control_surface.md)).
-
-`return_scores`, `return_nbest`, and `fusion_mode` exist in the internal config
-surface but are not yet documented as completed public behavior. See
-[`docs/SSOT.md`](docs/SSOT.md).
+Selection is fixed to the best decoder's rule: read the whole N-best, prefer any
+non-degenerate hypothesis (gzip-ratio gate) over a degenerate one, break ties by
+avg log-prob. The temperature-fallback climb re-decodes only failed windows
+(`beam_size=1` sampling) and stops at the first confident, non-degenerate rung.
+Set `suppress_cjk_kana=False` with otherwise-default options to reproduce the best
+decoder byte-for-byte. See [`docs/research/decoding_strategy.md`](docs/research/decoding_strategy.md).
 
 ## Scope
 

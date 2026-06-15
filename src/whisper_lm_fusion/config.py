@@ -5,10 +5,11 @@ Two scopes, deliberately separated (see docs/implementation_plan.md §4):
 - ``LoadConfig``   : init-time, set once in ``load()`` (model, device, fusion defaults).
 - ``DecodeOptions``: request-time, passed to ``transcribe()`` (search, gates, segmentation).
 
-The public surface is intentionally *not* a clone of faster-whisper.  The core
-knobs expose the self-evolve decoding strategies discovered in the phase3 runs:
-N-best selection, conditional fallback, language branching, script masking,
-confidence-gated context, and optional alignment hooks.
+``DecodeOptions`` is the **sweep surface**.  Its defaults reproduce the verified
+self-evolve best decoder (``best_transcribe_phase3_013``) exactly; every CT2
+``Whisper.generate`` knob is exposed so a sweep can vary it without editing engine
+code.  The one deliberate addition on top of the best decoder is
+``suppress_cjk_kana`` (Chinese/Japanese script masking).
 """
 
 from __future__ import annotations
@@ -17,15 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-LanguagePolicy = Literal["fixed", "per_window_confident", "dual_band"]
-FallbackPolicy = Literal["off", "gate_fail", "low_logprob", "degenerate", "always"]
-SelectionPolicy = Literal[
-    "axis_aware",
-    "logprob",
-    "longer_within_margin",
-    "token_mbr",
-]
-ContextPolicy = Literal["off", "always", "confidence_gated"]
+# Only the two language branches the best decoder actually uses.
+LanguagePolicy = Literal["fixed", "per_window_confident"]
+# Best resets context unless the window is confident+clean; "off" disables carry.
+ContextPolicy = Literal["off", "confidence_gated"]
 
 
 @dataclass(frozen=True)
@@ -78,56 +74,53 @@ class FusionOptions:
 
 @dataclass(frozen=True)
 class DecodeOptions:
-    """Request-time decoding options.
+    """Request-time decoding options — the sweep surface.
 
-    Defaults are conservative and usable as a plain STT wrapper.  The extra knobs
-    are the compressed control surface of the self-evolve strategy taxonomy, so a
-    sweep runner can turn them on/off without editing engine code.
+    Defaults reproduce ``best_transcribe_phase3_013`` exactly (set
+    ``suppress_cjk_kana=False`` for byte-for-byte equivalence; it is the one
+    behavior added on top of the best decoder).  The full CT2 ``Whisper.generate``
+    parameter set is exposed so a sweep runner can turn every knob without
+    touching engine code.
     """
 
     # language / task
     language: str = "ko"  # base prompt token: <|ko|>
     task: str = "transcribe"
 
-    # search / N-best
+    # --- CT2 Whisper.generate surface (full) ------------------------------
+    # Defaults match the best decoder's first pass / CT2 generate defaults, so
+    # leaving them untouched reproduces the best decoder.  All are sweepable.
     beam_size: int = 5
-    num_hypotheses: int = 5
+    num_hypotheses: int = 5  # N-best width returned by generate (read whole beam)
     patience: float = 2.0
-    sampling_temperature: float = 0.0
-    sampling_topk: int = 1  # >1 enables top-k sampling (with sampling_temperature)
     length_penalty: float = 1.0
     repetition_penalty: float = 1.0  # >1 penalizes repeats (anti-loop/hallucination)
     no_repeat_ngram_size: int = 0  # 0 = disabled
     max_length: int = 448  # max generated tokens per window
-
-    # hypothesis selection; maps multiple phase3 ideas into one sweepable surface
-    selection_policy: SelectionPolicy = "axis_aware"
-    prefer_longer_within_margin: bool = False
-    score_margin: float = 0.10
-    min_length_ratio_for_longer: float = 1.05
+    sampling_topk: int = 1  # 1 = greedy within beam; >1 / 0 enable sampling
+    sampling_topp: float = 1.0  # nucleus sampling cutoff (1.0 = off)
+    sampling_temperature: float = 0.0  # first-pass temperature (greedy with topk=1)
+    suppress_blank: bool = True
+    suppress_tokens: tuple[int, ...] = (-1,)  # -1 = model config's default symbol set
+    max_initial_timestamp_index: int = 50
 
     # acceptance / failure gates
     logprob_threshold: float = -1.0
     no_speech_threshold: float = 0.6
-    no_speech_logprob_threshold: float = -1.0
     compression_ratio_threshold: float = 2.4
 
-    # conditional fallback: retry only failed windows, not every window
-    fallback_policy: FallbackPolicy = "off"
-    temperature_fallback: tuple[float, ...] = ()
-    fallback_sampling_topk: int = 0  # 0 => use sampling_topk
+    # temperature-fallback climb (empty tuple => fallback disabled). The fallback
+    # pass decodes at beam_size=1 with sampling (``fallback_sampling_topk``), and
+    # stops climbing as soon as a rung is confident and non-degenerate.
+    temperature_fallback: tuple[float, ...] = (0.2, 0.4, 0.6)
+    fallback_sampling_topk: int = 0  # 0 => sample the full distribution
 
-    # language branch / prompt policy from phase3_013 family
-    language_policy: LanguagePolicy = "fixed"
+    # per-window language branch (detect_language override)
+    language_policy: LanguagePolicy = "per_window_confident"
     language_override_prob: float = 0.7
-    dual_language_low_prob: float = 0.4
-    dual_language_high_prob: float = 0.7
 
-    # token constraints and script mask
-    suppress_blank: bool = True
-    suppress_tokens: tuple[int, ...] = (-1,)  # -1 = model config's default symbol set
+    # script mask — the one addition on top of the best decoder.
     suppress_cjk_kana: bool = True
-    max_initial_timestamp_index: int = 50
 
     # segmentation / seek backbone
     window_seconds: float = 30.0
@@ -135,12 +128,12 @@ class DecodeOptions:
     min_advance_seconds: float = 20.0
     silence_percentile: float = 20.0
 
-    # context carry policy; confidence_gated is the phase3 lesson, not always-on rolling text
-    max_context_tokens: int = 200
+    # confidence-gated long-form context carry
     context_policy: ContextPolicy = "confidence_gated"
+    max_context_tokens: int = 200
 
-    # alignment hook.  Backends that cannot provide align posterior leave this as no-op.
-    align_tail_trim: bool = False
+    # align()-posterior tail trim (loop-tail removal). No-op on backends without align.
+    align_tail_trim: bool = True
     align_prob_floor: float = 0.3
     align_min_run: int = 8
     align_trigger_low_logprob: bool = True
@@ -152,7 +145,7 @@ class DecodeOptions:
     topk: int | None = None
     fusion_debug: bool = False
 
-    # output opt-in
+    # output opt-in (diagnostics only; do not affect the decode path)
     return_segments: bool = False
     return_scores: bool = False
     return_nbest: bool = False

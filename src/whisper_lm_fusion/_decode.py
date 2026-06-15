@@ -1,9 +1,9 @@
-"""Pure decoding helpers — replaceable self-evolve decoding units.
+"""Pure decoding helpers — backend-free units of the best decoder.
 
-These helpers implement the *compressed control surface* of the phase3 strategy
-inventory: RMS/silence long-form cut, timestamp seek, N-best selection,
-conditional fallback gates, no-speech emission gating, and optional MBR-style
-selection.  They intentionally stay free of CTranslate2 imports.
+These implement the verified ``best_transcribe_phase3_013`` decoding policy:
+RMS/silence long-form cut, last-timestamp seek, whole-N-best degeneracy-gated
+selection, and the temperature-fallback trigger.  They intentionally stay free
+of CTranslate2 imports so they are unit-testable without a model.
 """
 
 from __future__ import annotations
@@ -28,11 +28,11 @@ def compression_ratio(text: str) -> float:
     return len(payload) / len(compressed)
 
 
-# --- N-best / branch selection --------------------------------------------
+# --- N-best selection ------------------------------------------------------
 
 @dataclass
 class Candidate:
-    """One raw candidate from a decode branch."""
+    """One raw candidate from a decode branch (a single N-best entry)."""
 
     token_ids: list[int]
     text: str
@@ -55,7 +55,6 @@ class Hypothesis:
     degenerate: bool
     no_speech_prob: float
     candidates: list[Candidate] = field(default_factory=list)
-    dropped_no_speech: bool = False
     selected_source: str = "base"
     selected_language: str | None = None
     selected_temperature: float | None = None
@@ -96,78 +95,40 @@ def make_candidates(
     return candidates
 
 
-def _token_distance(a: Sequence[int], b: Sequence[int]) -> int:
-    """Small Levenshtein distance for N-best MBR.  Used only on short candidate sets."""
-    if a == b:
-        return 0
-    if not a:
-        return len(b)
-    if not b:
-        return len(a)
-    prev = list(range(len(b) + 1))
-    for i, ai in enumerate(a, start=1):
-        cur = [i]
-        for j, bj in enumerate(b, start=1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ai != bj)))
-        prev = cur
-    return prev[-1]
-
-
-def _mbr_rank(c: Candidate, pool: Sequence[Candidate]) -> tuple[float, float]:
-    denom = max(len(pool) - 1, 1)
-    dist = 0.0
-    for other in pool:
-        if other is c:
-            continue
-        norm = max(len(c.token_ids), len(other.token_ids), 1)
-        dist += _token_distance(c.token_ids, other.token_ids) / norm
-    return (dist / denom, -c.logprob)
-
-
-def _length_bonus_allowed(cand: Candidate, best: Candidate, options: DecodeOptions) -> bool:
-    if cand.degenerate or best.degenerate:
-        return False
-    if cand.logprob < best.logprob - options.score_margin:
-        return False
-    cand_len = max(len(cand.text), len(cand.token_ids))
-    best_len = max(len(best.text), len(best.token_ids), 1)
-    return cand_len >= best_len * options.min_length_ratio_for_longer
-
-
 def select_candidate(candidates: Sequence[Candidate], options: DecodeOptions) -> Candidate | None:
-    """Select a candidate using one of the self-evolve selection strategies.
+    """Pick the best candidate across the whole N-best (and any fallback rungs).
 
-    Policies:
-    - ``axis_aware``: suppress repetitive candidates first, then maximize logprob.
-    - ``longer_within_margin``: recover likely deletions by accepting a longer clean
-      candidate within ``score_margin`` of the current best.
-    - ``token_mbr``: choose the token medoid of clean N-best candidates.
-    - ``logprob``: pure score baseline.
+    The best decoder's rule (``_is_better``): a non-degenerate hypothesis always
+    beats a degenerate one; within a class, higher avg log-prob wins.  So if any
+    clean candidate exists, take the highest-logprob clean one; otherwise take the
+    highest-logprob candidate overall.
     """
     pool = [c for c in candidates if c.text]
     if not pool:
         return None
-
-    if options.selection_policy == "logprob":
-        return max(pool, key=lambda c: c.logprob)
-
     clean = [c for c in pool if not c.degenerate]
     search_pool = clean or pool
+    return max(search_pool, key=lambda c: c.logprob)
 
-    if options.selection_policy == "token_mbr" and len(search_pool) > 1:
-        return min(search_pool, key=lambda c: _mbr_rank(c, search_pool))
 
-    best = max(search_pool, key=lambda c: c.logprob)
-
-    use_longer = (
-        options.selection_policy == "longer_within_margin"
-        or options.prefer_longer_within_margin
+def hypothesis_from_candidates(
+    candidates: Sequence[Candidate],
+    options: DecodeOptions,
+) -> Hypothesis:
+    selected = select_candidate(candidates, options)
+    if selected is None:
+        return Hypothesis([], "", float("-inf"), True, 0.0, list(candidates))
+    return Hypothesis(
+        token_ids=list(selected.token_ids),
+        text=selected.text,
+        logprob=selected.logprob,
+        degenerate=selected.degenerate,
+        no_speech_prob=selected.no_speech_prob,
+        candidates=list(candidates),
+        selected_source=selected.source,
+        selected_language=selected.language,
+        selected_temperature=selected.temperature,
     )
-    if use_longer:
-        for cand in sorted(search_pool, key=lambda c: (len(c.text), c.logprob), reverse=True):
-            if _length_bonus_allowed(cand, best, options):
-                return cand
-    return best
 
 
 def select_hypothesis(
@@ -177,7 +138,7 @@ def select_hypothesis(
     options: DecodeOptions,
     no_speech_prob: float = 0.0,
 ) -> Hypothesis:
-    """Compatibility wrapper around candidate selection for a single branch."""
+    """Convenience wrapper: build candidates from one branch and select."""
     candidates = make_candidates(
         scores,
         sequences_ids,
@@ -189,53 +150,25 @@ def select_hypothesis(
     return hypothesis_from_candidates(candidates, options)
 
 
-def hypothesis_from_candidates(
-    candidates: Sequence[Candidate],
-    options: DecodeOptions,
-) -> Hypothesis:
-    selected = select_candidate(candidates, options)
-    if selected is None:
-        return Hypothesis([], "", float("-inf"), True, 0.0, list(candidates))
-    dropped = should_drop_for_no_speech(selected, options)
-    return Hypothesis(
-        token_ids=list(selected.token_ids),
-        text="" if dropped else selected.text,
-        logprob=selected.logprob,
-        degenerate=selected.degenerate,
-        no_speech_prob=selected.no_speech_prob,
-        candidates=list(candidates),
-        dropped_no_speech=dropped,
-        selected_source=selected.source,
-        selected_language=selected.language,
-        selected_temperature=selected.temperature,
+def is_confident(logprob: float, no_speech_prob: float, options: DecodeOptions) -> bool:
+    """Best decoder's confidence gate: trust a window when its log-prob clears the
+    threshold OR the model is confident it is (no-)speech."""
+    return (
+        logprob >= options.logprob_threshold
+        or no_speech_prob >= options.no_speech_threshold
     )
 
 
 def should_fallback(hyp: Hypothesis, options: DecodeOptions) -> bool:
-    """Whether to run conditional temperature fallback for this window."""
-    if options.fallback_policy == "off" or not options.temperature_fallback:
-        return False
-    low_logprob = hyp.logprob < options.logprob_threshold
-    degenerate = hyp.degenerate
-    if options.fallback_policy == "always":
-        return True
-    if options.fallback_policy == "low_logprob":
-        return low_logprob
-    if options.fallback_policy == "degenerate":
-        return degenerate
-    return low_logprob or degenerate
+    """Run the temperature-fallback climb only when the first pass failed.
 
-
-def should_drop_for_no_speech(candidate: Candidate, options: DecodeOptions) -> bool:
-    """Joint no-speech emission gate.
-
-    This is intentionally not a hard ``no_speech_prob > threshold`` rule.  It only
-    drops text when no_speech is high *and* the text is already low-confidence or
-    degenerate, which matches the phase3 hallucination guard lesson.
+    Mirrors the best decoder: fall back unless the window is both confident and
+    non-degenerate.  An empty ``temperature_fallback`` disables the climb.
     """
-    if candidate.no_speech_prob <= options.no_speech_threshold:
+    if not options.temperature_fallback:
         return False
-    return candidate.logprob < options.no_speech_logprob_threshold or candidate.degenerate
+    confident = is_confident(hyp.logprob, hyp.no_speech_prob, options)
+    return not (confident and not hyp.degenerate)
 
 
 # --- RMS silence cut -------------------------------------------------------

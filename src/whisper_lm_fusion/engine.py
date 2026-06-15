@@ -1,21 +1,23 @@
 """Engine: ``load()`` once, ``transcribe()`` per request.
 
-The engine owns the self-evolved long-form pipeline: windowing, RMS silence cut,
-timestamp seek, language branch, conditional fallback, N-best selection, optional
-script suppression, optional align hook, and confidence-gated context carry.
+The engine owns the verified best long-form pipeline (``best_transcribe_phase3_013``):
+windowing, RMS silence cut, last-timestamp seek, per-window detect_language
+override, whole-N-best degeneracy-gated selection, beam_size=1 temperature
+fallback climb, align()-posterior loop-tail trim, optional CJK/kana script mask,
+and confidence-gated context carry.  The decode path is backend-agnostic; the
+``DecodeOptions`` defaults reproduce the best decoder (see config.py).
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 from whisper_lm_fusion import _decode
 from whisper_lm_fusion.backends import Backend, create_backend
-from whisper_lm_fusion.backends.base import LanguageProb, RawResult
 from whisper_lm_fusion.config import DecodeOptions, FusionOptions, LoadConfig
 from whisper_lm_fusion.metadata import load_metadata, verify_metadata
 from whisper_lm_fusion.results import Segment, TranscriptionResult
@@ -58,26 +60,30 @@ class Engine:
 
     # -- prompt / token constraints ----------------------------------------
 
-    def _build_prompt(
-        self,
-        options: DecodeOptions,
-        context_ids: list[int],
-        use_timestamps: bool,
-        *,
-        language: str | None = None,
+    def _build_sot(
+        self, options: DecodeOptions, use_timestamps: bool, *, language: str
     ) -> list[int]:
+        """Per-window SOT sequence (no context prefix).
+
+        A trailing ``<|notimestamps|>`` puts the decoder in clean-text mode; it is
+        omitted only on a dense full window whose seek needs the timestamp channel.
+        """
         tok = self._tokenizer
-        lang = language or options.language
         sot = [
             self._sot,
-            tok.convert_tokens_to_ids(f"<|{lang}|>"),
+            tok.convert_tokens_to_ids(f"<|{language}|>"),
             tok.convert_tokens_to_ids(f"<|{options.task}|>"),
         ]
         if not use_timestamps:
             sot = [*sot, self._notimestamps]
+        return sot
+
+    def _build_prompt(
+        self, active_sot: list[int], context_ids: list[int], options: DecodeOptions
+    ) -> list[int]:
         if context_ids and options.context_policy != "off" and options.max_context_tokens > 0:
-            return [self._startofprev, *context_ids[-options.max_context_tokens :], *sot]
-        return list(sot)
+            return [self._startofprev, *context_ids[-options.max_context_tokens :], *active_sot]
+        return list(active_sot)
 
     def _with_runtime_suppress_tokens(self, options: DecodeOptions) -> DecodeOptions:
         if not options.suppress_cjk_kana:
@@ -108,41 +114,26 @@ class Engine:
 
     # -- language policy ----------------------------------------------------
 
-    def _language_decision(
-        self,
-        features: Any,
-        options: DecodeOptions,
-    ) -> tuple[str, str | None, list[LanguageProb]]:
-        """Return ``(primary_language, secondary_language, probs)``.
+    def _language_decision(self, features: Any, options: DecodeOptions) -> str:
+        """Per-window language token.
 
-        ``secondary_language`` is only used for ``dual_band`` decode.  The base
-        language remains the safe fallback if detection is unsupported/uncertain.
+        ``fixed`` always uses the configured base language.  ``per_window_confident``
+        overrides it only when detect_language is confidently (>= override_prob)
+        another language, leaving ambiguous windows on the base path.
         """
         if options.language_policy == "fixed":
-            return options.language, None, []
+            return options.language
         probs = sorted(
             self._backend.detect_language(features),
             key=lambda p: p.probability,
             reverse=True,
         )
         if not probs:
-            return options.language, None, []
+            return options.language
         top = probs[0]
-        if top.language == options.language:
-            return options.language, None, probs
-        if options.language_policy == "per_window_confident":
-            if top.probability >= options.language_override_prob:
-                return top.language, None, probs
-            return options.language, None, probs
-        if (
-            options.dual_language_low_prob
-            <= top.probability
-            < options.dual_language_high_prob
-        ):
-            return options.language, top.language, probs
-        if top.probability >= options.language_override_prob:
-            return top.language, None, probs
-        return options.language, None, probs
+        if top.language != options.language and top.probability >= options.language_override_prob:
+            return top.language
+        return options.language
 
     # -- one-window decoding ------------------------------------------------
 
@@ -155,10 +146,10 @@ class Engine:
         *,
         source: str,
         language: str,
-        temperature: float | None = None,
-    ) -> tuple[RawResult, list[_decode.Candidate]]:
+        temperature: float | None,
+    ) -> list[_decode.Candidate]:
         result = self._backend.generate(features, prompt, options=options, fusion=fusion)
-        candidates = _decode.make_candidates(
+        return _decode.make_candidates(
             result.scores,
             result.sequences_ids,
             lambda ids: self._tokenizer.decode(ids, skip_special_tokens=True),
@@ -168,7 +159,6 @@ class Engine:
             language=language,
             temperature=temperature,
         )
-        return result, candidates
 
     def _decode_window(
         self,
@@ -178,110 +168,99 @@ class Engine:
         options: DecodeOptions,
         fusion: FusionOptions,
     ) -> _decode.Hypothesis:
-        primary_lang, secondary_lang, _lang_probs = self._language_decision(features, options)
-        all_candidates: list[_decode.Candidate] = []
+        language = self._language_decision(features, options)
+        active_sot = self._build_sot(options, use_timestamps, language=language)
+        prompt = self._build_prompt(active_sot, context_ids, options)
 
-        for idx, lang in enumerate([primary_lang, secondary_lang]):
-            if lang is None:
-                continue
-            prompt = self._build_prompt(options, context_ids, use_timestamps, language=lang)
-            _result, candidates = self._decode_once(
-                features,
-                prompt,
-                options,
-                fusion,
-                source="base" if idx == 0 else "dual_language",
-                language=lang,
-                temperature=options.sampling_temperature,
-            )
-            all_candidates.extend(candidates)
+        # First pass: beam search, read the whole N-best.
+        candidates = self._decode_once(
+            features,
+            prompt,
+            options,
+            fusion,
+            source="base",
+            language=language,
+            temperature=options.sampling_temperature,
+        )
+        hyp = _decode.hypothesis_from_candidates(candidates, options)
 
-        hyp = _decode.hypothesis_from_candidates(all_candidates, options)
+        # Fallback: temperature climb at beam_size=1, only if the whole beam
+        # failed; stop as soon as a rung is confident and non-degenerate.
         if _decode.should_fallback(hyp, options):
-            fallback_candidates: list[_decode.Candidate] = []
+            accumulated = list(candidates)
+            topk = options.fallback_sampling_topk
             for temp in options.temperature_fallback:
-                if temp == options.sampling_temperature:
-                    continue
-                topk = options.fallback_sampling_topk or options.sampling_topk
-                fallback_options = replace(
+                rung_options = replace(
                     options,
-                    sampling_temperature=temp,
+                    beam_size=1,
+                    num_hypotheses=1,
                     sampling_topk=topk,
+                    sampling_temperature=temp,
                 )
-                prompt = self._build_prompt(
-                    fallback_options,
-                    context_ids,
-                    use_timestamps,
-                    language=primary_lang,
-                )
-                _result, candidates = self._decode_once(
+                rung = self._decode_once(
                     features,
                     prompt,
-                    fallback_options,
+                    rung_options,
                     fusion,
                     source="temperature_fallback",
-                    language=primary_lang,
+                    language=language,
                     temperature=temp,
                 )
-                fallback_candidates.extend(candidates)
-            if fallback_candidates:
-                hyp = _decode.hypothesis_from_candidates(
-                    [*all_candidates, *fallback_candidates],
-                    options,
-                )
+                accumulated.extend(rung)
+                hyp = _decode.hypothesis_from_candidates(accumulated, options)
+                if rung and _decode.is_confident(
+                    rung[0].logprob, rung[0].no_speech_prob, options
+                ) and not rung[0].degenerate:
+                    break
 
-        return self._maybe_align_trim(features, hyp, options)
+        return self._maybe_align_trim(features, active_sot, hyp, options)
 
     def _maybe_align_trim(
         self,
         features: Any,
+        active_sot: list[int],
         hyp: _decode.Hypothesis,
         options: DecodeOptions,
     ) -> _decode.Hypothesis:
-        if not options.align_tail_trim or not hyp.token_ids or hyp.dropped_no_speech:
+        if not options.align_tail_trim or not hyp.token_ids:
             return hyp
-        trigger = False
-        if options.align_trigger_degenerate and hyp.degenerate:
-            trigger = True
-        if options.align_trigger_low_logprob and hyp.logprob < options.logprob_threshold:
-            trigger = True
+        trigger = (options.align_trigger_degenerate and hyp.degenerate) or (
+            options.align_trigger_low_logprob and hyp.logprob < options.logprob_threshold
+        )
         if not trigger:
             return hyp
-        trimmed = self._backend.align_tail_trim(features, hyp.token_ids, options=options)
-        if not trimmed or trimmed == hyp.token_ids:
+        text_ids = [t for t in hyp.token_ids if t < self._eot]
+        if not text_ids:
+            return hyp
+        trimmed = self._backend.align_tail_trim(
+            features, active_sot, text_ids, options=options
+        )
+        if not trimmed or trimmed == text_ids:
             return hyp
         text = self._tokenizer.decode(trimmed, skip_special_tokens=True).strip()
-        if not text:
-            return hyp
-        cr = _decode.compression_ratio(text)
+        # degenerate is left as selected (matches the best decoder); after a trim
+        # trigger the window never seeds context regardless.
         return replace(
             hyp,
             token_ids=list(trimmed),
             text=text,
-            degenerate=cr > options.compression_ratio_threshold,
             selected_source=f"{hyp.selected_source}+align_trim",
         )
 
     # -- context policy -----------------------------------------------------
 
-    def _update_context(
-        self,
-        hyp: _decode.Hypothesis,
-        options: DecodeOptions,
-        current: list[int],
-    ) -> list[int]:
+    def _update_context(self, hyp: _decode.Hypothesis, options: DecodeOptions) -> list[int]:
+        """Seed the next window only from a confident, non-degenerate window;
+        otherwise reset (the best decoder never propagates a failed decode)."""
         if options.context_policy == "off":
             return []
-        if not hyp.token_ids or hyp.dropped_no_speech:
-            return current if hyp.no_speech_prob >= options.no_speech_threshold else []
-        clean_ids = [t for t in hyp.token_ids if t < self._eot]
-        if options.context_policy == "always":
-            return clean_ids
-        if hyp.logprob >= options.logprob_threshold and not hyp.degenerate:
-            return clean_ids
-        if hyp.no_speech_prob < options.no_speech_threshold:
-            return []
-        return current
+        if (
+            hyp.token_ids
+            and hyp.logprob >= options.logprob_threshold
+            and not hyp.degenerate
+        ):
+            return [t for t in hyp.token_ids if t < self._eot]
+        return []
 
     # -- main loop ----------------------------------------------------------
 
@@ -337,7 +316,7 @@ class Engine:
                     )
                 )
 
-            context_ids = self._update_context(hyp, options, context_ids)
+            context_ids = self._update_context(hyp, options)
 
             seek = _decode.advance_seek(
                 seek,

@@ -58,6 +58,7 @@ class Ct2Backend(Backend):
             "no_repeat_ngram_size": options.no_repeat_ngram_size,
             "max_length": options.max_length,
             "sampling_topk": options.sampling_topk,
+            "sampling_topp": options.sampling_topp,
             "sampling_temperature": options.sampling_temperature,
             "suppress_blank": options.suppress_blank,
             "suppress_tokens": suppress_tokens,
@@ -102,48 +103,54 @@ class Ct2Backend(Backend):
     def align_tail_trim(
         self,
         features: Any,
+        prompt: list[int],
         token_ids: list[int],
         *,
         options: DecodeOptions,
     ) -> list[int] | None:
-        """Best-effort CT2 alignment hook.
+        """CT2 alignment-posterior tail trim (best decoder's loop-tail removal).
 
-        CT2 alignment APIs differ by version.  Rather than guess incorrectly and
-        break decoding, this method only activates when a compatible low-level
-        method is present and returns a recognized posterior structure.  In most
-        environments it will safely no-op; the algorithm surface remains exposed
-        for runners/backends that implement alignment.
+        Calls ``Whisper.align(features, start_sequence, target_ids, num_frames)``
+        and reads ``text_token_probs`` (the per-token aligned posterior).  Drops
+        the longest trailing run of sub-floor tokens when it is at least
+        ``align_min_run`` long, so a sustained loop tail is clipped but a single
+        quiet final word is not.  ``token_ids`` are already the text ids (special/
+        timestamp ids stripped by the engine).
         """
         align = getattr(self._model, "align", None)
         if align is None or not token_ids:
             return None
+        num_frames = int(features.shape[-1])
         try:
-            raw = align(features, [token_ids])
-        except TypeError:
+            result = align(features, list(prompt), [list(token_ids)], num_frames)[0]
+        except (TypeError, RuntimeError, IndexError):
             return None
-        except Exception:
-            return None
-        # Expected-ish forms are backend/version dependent.  Support a simple
-        # trailing probability list if provided; otherwise leave unchanged.
-        probs = getattr(raw, "probs", None) or getattr(raw, "probabilities", None)
-        if isinstance(raw, list) and raw:
-            probs = getattr(raw[0], "probs", None) or getattr(raw[0], "probabilities", None)
+        probs = getattr(result, "text_token_probs", None)
         if not probs:
             return None
         try:
             prob_list = [float(p) for p in probs]
         except (TypeError, ValueError):
             return None
-        trim_at = _low_prob_tail_start(prob_list, options.align_prob_floor, options.align_min_run)
+        trim_at = _low_prob_tail_start(
+            prob_list, len(token_ids), options.align_prob_floor, options.align_min_run
+        )
         if trim_at is None or trim_at <= 0 or trim_at >= len(token_ids):
             return None
         return token_ids[:trim_at]
 
 
-def _low_prob_tail_start(probs: list[float], floor: float, min_run: int) -> int | None:
+def _low_prob_tail_start(
+    probs: list[float], n_tokens: int, floor: float, min_run: int
+) -> int | None:
+    """Start index of the trailing sub-floor run, or None if shorter than min_run.
+
+    Iterates from the end of the aligned region (``min(len(probs), n_tokens)``),
+    matching the best decoder's loop bound.
+    """
     run = 0
     start: int | None = None
-    for i in range(len(probs) - 1, -1, -1):
+    for i in range(min(len(probs), n_tokens) - 1, -1, -1):
         if probs[i] < floor:
             run += 1
             start = i
