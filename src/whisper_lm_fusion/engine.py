@@ -208,6 +208,9 @@ class Engine:
                 )
                 accumulated.extend(rung)
                 hyp = _decode.hypothesis_from_candidates(accumulated, options)
+                # beam_size=1 / num_hypotheses=1 => exactly one candidate per rung;
+                # rung[0] is this rung's own decode (matches the best decoder's
+                # per-rung [0] confidence check), not the accumulated winner.
                 if rung and _decode.is_confident(
                     rung[0].logprob, rung[0].no_speech_prob, options
                 ) and not rung[0].degenerate:

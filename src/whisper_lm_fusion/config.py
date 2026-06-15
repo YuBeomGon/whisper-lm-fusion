@@ -98,7 +98,6 @@ class DecodeOptions:
     no_repeat_ngram_size: int = 0  # 0 = disabled
     max_length: int = 448  # max generated tokens per window
     sampling_topk: int = 1  # 1 = greedy within beam; >1 / 0 enable sampling
-    sampling_topp: float = 1.0  # nucleus sampling cutoff (1.0 = off)
     sampling_temperature: float = 0.0  # first-pass temperature (greedy with topk=1)
     suppress_blank: bool = True
     suppress_tokens: tuple[int, ...] = (-1,)  # -1 = model config's default symbol set

@@ -127,7 +127,7 @@ CTranslate2 `Whisper.generate` surface so a sweep can vary every knob.
 
 | group | params (defaults) |
 |---|---|
-| search (full CT2 generate surface) | `beam_size=5`, `num_hypotheses=5`, `patience=2.0`, `length_penalty=1.0`, `repetition_penalty=1.0`, `no_repeat_ngram_size=0`, `max_length=448`, `sampling_topk=1`, `sampling_topp=1.0`, `sampling_temperature=0.0` |
+| search (full CT2 generate surface) | `beam_size=5`, `num_hypotheses=5`, `patience=2.0`, `length_penalty=1.0`, `repetition_penalty=1.0`, `no_repeat_ngram_size=0`, `max_length=448`, `sampling_topk=1`, `sampling_temperature=0.0` |
 | constraints | `suppress_blank=True`, `suppress_tokens=(-1,)`, `max_initial_timestamp_index=50` |
 | gates | `logprob_threshold=-1.0`, `no_speech_threshold=0.6`, `compression_ratio_threshold=2.4` |
 | fallback | `temperature_fallback=(0.2,0.4,0.6)` (empty → off), `fallback_sampling_topk=0` — climb at `beam_size=1`, stop on first confident+clean rung |

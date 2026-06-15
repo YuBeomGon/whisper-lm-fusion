@@ -10,6 +10,32 @@ from whisper_lm_fusion.backends.base import Backend, LanguageProb, RawResult
 from whisper_lm_fusion.config import DecodeOptions, FusionOptions, LoadConfig
 
 
+def build_generate_kwargs(options: DecodeOptions, fusion: FusionOptions) -> dict[str, Any]:
+    """Map ``DecodeOptions`` onto CTranslate2 ``Whisper.generate`` kwargs.
+
+    Every key here MUST be a real ``Whisper.generate`` parameter — the engine
+    tests mock the backend and cannot catch an unsupported kwarg, so
+    ``tests/test_ct2_kwargs.py`` guards this dict against the live CT2 signature.
+    """
+    return {
+        "beam_size": options.beam_size,
+        "num_hypotheses": min(options.num_hypotheses, max(options.beam_size, 1)),
+        "patience": options.patience,
+        "length_penalty": options.length_penalty,
+        "repetition_penalty": options.repetition_penalty,
+        "no_repeat_ngram_size": options.no_repeat_ngram_size,
+        "max_length": options.max_length,
+        "sampling_topk": options.sampling_topk,
+        "sampling_temperature": options.sampling_temperature,
+        "suppress_blank": options.suppress_blank,
+        "suppress_tokens": list(options.suppress_tokens),
+        "max_initial_timestamp_index": options.max_initial_timestamp_index,
+        "return_scores": True,
+        "return_no_speech_prob": True,
+        **fusion.to_generate_kwargs(),
+    }
+
+
 class Ct2Backend(Backend):
     """Runs an already-CT2-converted Whisper model via ``ctranslate2``."""
 
@@ -48,25 +74,7 @@ class Ct2Backend(Backend):
         options: DecodeOptions,
         fusion: FusionOptions,
     ) -> RawResult:
-        suppress_tokens = list(options.suppress_tokens)
-        kwargs = {
-            "beam_size": options.beam_size,
-            "num_hypotheses": min(options.num_hypotheses, max(options.beam_size, 1)),
-            "patience": options.patience,
-            "length_penalty": options.length_penalty,
-            "repetition_penalty": options.repetition_penalty,
-            "no_repeat_ngram_size": options.no_repeat_ngram_size,
-            "max_length": options.max_length,
-            "sampling_topk": options.sampling_topk,
-            "sampling_topp": options.sampling_topp,
-            "sampling_temperature": options.sampling_temperature,
-            "suppress_blank": options.suppress_blank,
-            "suppress_tokens": suppress_tokens,
-            "max_initial_timestamp_index": options.max_initial_timestamp_index,
-            "return_scores": True,
-            "return_no_speech_prob": True,
-            **fusion.to_generate_kwargs(),
-        }
+        kwargs = build_generate_kwargs(options, fusion)
         result = self._model.generate(features, [prompt], **kwargs)[0]
         return RawResult(
             sequences_ids=[list(s) for s in result.sequences_ids],
