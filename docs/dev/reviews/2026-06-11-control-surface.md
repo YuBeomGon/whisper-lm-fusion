@@ -5,6 +5,9 @@
 - **결과 요약**: ✅ 통과 관찰 7건 / ⚠️ 개선 6건 / ❌ 차단 0건
 - **테스트**: `PYTHONPATH=src python -m pytest -q` → `28 passed in 0.07s`
 
+> Historical note: this report is retained as review history for the target commit.
+> Current public behavior is defined by SSOT and the guide docs.
+
 핵심: **계약 위반(❌)은 없다.** LM fusion optional boundary, load/request 기본값 분리, metadata gate,
 정책 enum 분기는 모두 SSOT/control-surface 계약대로 동작한다. 발견 사항은 전부 문서·코드 표현
 불일치(§5)와 테스트 커버리지 공백(§6) 중심의 개선 항목이다. 가장 중요한 것은 README가

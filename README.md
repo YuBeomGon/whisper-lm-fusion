@@ -130,7 +130,7 @@ the library stays generic and free of heavy audio-decoding deps. See
 | language | `language="ko"`, `task="transcribe"` |
 | policy | `selection_policy="axis_aware"`, `fallback_policy="off"`, `language_policy="fixed"`, `context_policy="confidence_gated"` — the self-evolve control surface; each switches internal logic. Full values/sub-knobs in [`pipeline_control_surface.md`](docs/research/pipeline_control_surface.md) |
 | fusion | `lm_enabled=False`, `alpha=None`, `topk=None` (None → engine defaults), `fusion_debug=False` |
-| output | `return_segments=False` |
+| output | `return_segments=False`, `return_scores=False`, `return_nbest=False` |
 
 Defaults follow the verified backbone in
 [`docs/research/decoding_strategy.md`](docs/research/decoding_strategy.md). The
@@ -141,8 +141,9 @@ value; a faster-whisper-style temperature fallback ladder is implemented via
 windows (see the `policy` row and
 [`docs/research/pipeline_control_surface.md`](docs/research/pipeline_control_surface.md)).
 
-`return_scores`, `return_nbest`, and `fusion_mode` exist in the internal config
-surface but are not yet documented as completed public behavior. See
+`return_scores` and `return_nbest` populate diagnostic outputs when requested.
+`fusion_mode` remains a compatibility label in the config/metadata surface; it
+is not a behavior switch in the current CT2 generate path. See
 [`docs/SSOT.md`](docs/SSOT.md).
 
 ## Scope
