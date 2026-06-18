@@ -85,8 +85,8 @@ result = engine.transcribe(
 ```
 
 - `load()` = model/tokenizer 보관(부팅 1회). `transcribe()`는 매 요청 재로드 X.
-- 결과는 `text` 기본, 현재 구현된 opt-in 결과는 `segments`.
-- `return_scores` / `return_nbest`는 config 표면에 있으나 구현 완료 전까지 공개 API로 홍보하지 않는다.
+- 결과는 `text` 기본, opt-in으로 `segments`, `scores`, `nbest`를 채운다.
+- `fusion_mode`는 config/metadata 라벨로 남아 있으나 현재 동작을 바꾸는 switch는 아니다.
 
 ---
 

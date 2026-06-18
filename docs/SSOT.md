@@ -70,17 +70,17 @@ Implemented today:
 - `DecodeOptions` keyword overrides
 - `TranscriptionResult.text`
 - `TranscriptionResult.segments` when `return_segments=True`
+- `TranscriptionResult.scores` when `return_scores=True`
+- `TranscriptionResult.nbest` when `return_nbest=True`
 - backend registry via `register_backend(...)`
 - KenLM metadata sidecar loading and verification
 
-Reserved but not fully implemented:
+Reserved compatibility label:
 
-- `return_scores`
-- `return_nbest`
 - `fusion_mode`
 
-These names may stay in the config surface, but public docs should not promise
-populated scores/N-best output until the implementation fills them.
+`fusion_mode` may stay in the config/metadata surface as a compatibility label,
+but it is not a behavior switch in the current CT2 generate path.
 
 ## 4. Backend And Fusion Status
 
@@ -171,8 +171,8 @@ Required before GitHub release:
 - Make examples match the input contract, especially mono/resampling behavior.
 - Add friendly error messages for bad language/task tokens and unsupported fusion.
 - Add or document tokenizer/model hash generation for KenLM metadata.
-- Do not advertise `return_scores`, `return_nbest`, or `fusion_mode` as supported
-  behavior until the implementation is complete.
+- Do not advertise `fusion_mode` as a behavior switch until an implementation
+  consumes it.
 
 ## 7. Documentation Map
 
@@ -183,4 +183,3 @@ Required before GitHub release:
 - [`docs/research/assets/`](research/assets/): raw experiment inventories backing the strategy notes.
 - [`docs/dev/implementation_plan.md`](dev/implementation_plan.md): implementation history and planning notes.
 - [`docs/archive/principles.md`](archive/principles.md): archived design-principles note (superseded by this document).
-

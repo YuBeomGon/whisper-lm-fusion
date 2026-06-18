@@ -1,86 +1,79 @@
-# Self-Evolve STT Pipeline Control Surface
+# rewrite/best-phase3-013 Control Surface
 
-이 문서는 `whisper-lm-fusion` wrapper가 노출하는 sweep 가능한 파이프라인 노브를 정리한다.
-목표는 faster-whisper 옵션을 그대로 복제하는 것이 아니라, phase3 self-evolve에서 발견된
-알고리즘을 제품형 파이프라인의 작은 control surface로 압축하는 것이다.
+이 문서는 `rewrite/best-phase3-013` 브랜치가 실제로 노출하는 sweep 가능한 노브를
+정리한다. 이 브랜치는 실험 정책 enum을 확장하는 대신, 검증된
+`best_transcribe_phase3_013` 디코딩 규칙을 고정하고 수치 knob만 바깥으로 둔다.
 
-## 1. Core backbone
+## 1. Core exposed knobs
 
-| 축 | 옵션 | 설명 |
+| 축 | 옵션 | 기본 |
 |---|---|---|
-| long-form | `window_seconds`, `min_advance_seconds`, `silence_percentile`, `timestamp_resolution` | 30초 window, RMS trough cut, timestamp seek |
-| search | `beam_size`, `num_hypotheses`, `patience` | beam/N-best backbone |
-| gates | `logprob_threshold`, `compression_ratio_threshold`, `no_speech_threshold` | low-confidence, 반복, no-speech guard |
-| context | `context_policy`, `max_context_tokens` | rolling context는 기본 confidence-gated |
+| search / N-best | `beam_size`, `num_hypotheses`, `patience` | `5`, `5`, `2.0` |
+| CT2 generate | `length_penalty`, `repetition_penalty`, `no_repeat_ngram_size`, `max_length`, `sampling_topk`, `sampling_temperature` | CT2/best-compatible defaults |
+| constraints | `suppress_blank`, `suppress_tokens`, `max_initial_timestamp_index`, `suppress_cjk_kana` | `True`, `(-1,)`, `50`, `True` |
+| gates | `logprob_threshold`, `no_speech_threshold`, `compression_ratio_threshold` | `-1.0`, `0.6`, `2.4` |
+| fallback climb | `temperature_fallback`, `fallback_sampling_topk` | `(0.2, 0.4, 0.6)`, `0` |
+| language | `language`, `task`, `language_policy`, `language_override_prob` | `ko`, `transcribe`, `per_window_confident`, `0.7` |
+| long-form seek | `window_seconds`, `timestamp_resolution`, `min_advance_seconds`, `silence_percentile` | `30.0`, `0.02`, `20.0`, `20.0` |
+| context | `context_policy`, `max_context_tokens` | `confidence_gated`, `200` |
+| align trim | `align_tail_trim`, `align_prob_floor`, `align_min_run`, trigger flags | `True`, `0.3`, `8`, `True` |
+| fusion | `lm_enabled`, `alpha`, `topk`, `fusion_debug` | `False`, `None`, `None`, `False` |
+| diagnostics | `return_segments`, `return_scores`, `return_nbest` | all `False` |
 
-## 2. Self-evolve derived algorithms
+## 2. Fixed algorithms
 
-| 알고리즘 | 옵션 | 기본값 | sweep 예 |
-|---|---|---:|---|
-| Axis-aware N-best selector | `selection_policy="axis_aware"` | on | `axis_aware`, `logprob` |
-| Longer-within-margin selector | `prefer_longer_within_margin`, `score_margin`, `min_length_ratio_for_longer` | off | deletion 보정 후보 |
-| Token MBR selector | `selection_policy="token_mbr"` | off | N-best medoid 선택 |
-| Conditional temperature fallback | `fallback_policy`, `temperature_fallback`, `fallback_sampling_topk` | off | `gate_fail` + `(0.2,0.4,0.6)` |
-| Per-window language override | `language_policy`, `language_override_prob` | fixed | `per_window_confident`, prob `0.7` |
-| Ambiguous dual-language branch | `language_policy="dual_band"`, `dual_language_low_prob`, `dual_language_high_prob` | off | `[0.4,0.7)` dual decode |
-| CJK/Kana script suppress | `suppress_cjk_kana` | true | usually fixed true |
-| Align tail trim hook | `align_tail_trim`, `align_prob_floor`, `align_min_run`, trigger flags | off | backend 지원 시만 동작 |
-| Repetition guard | `repetition_penalty`, `no_repeat_ngram_size` | off | loop 완화 |
+The following algorithms are intentionally fixed in this branch:
 
-## 3. Suggested sweep groups
+- N-best selection: prefer non-degenerate candidates, then highest logprob.
+- Fallback trigger: run only when the selected candidate is not confident+clean.
+- Fallback pass: `beam_size=1`, `num_hypotheses=1`, configured temperature ladder.
+- Language branch: fixed base language or confident single-language override.
+- Context carry: only confident, non-degenerate windows seed the next prompt.
 
-### A. Search / gate baseline
+## 3. Example sweep groups
+
+### Search / deletion resistance
 
 ```python
 DecodeOptions(
     beam_size=5,
     num_hypotheses=5,
     patience=2.0,
-    logprob_threshold=-1.0,
-    no_speech_threshold=0.6,
     compression_ratio_threshold=2.4,
-    context_policy="confidence_gated",
 )
 ```
 
-### B. Self-evolve strong options
+### Fallback climb
 
 ```python
 DecodeOptions(
-    selection_policy="axis_aware",
-    prefer_longer_within_margin=True,
-    score_margin=0.10,
-    fallback_policy="gate_fail",
     temperature_fallback=(0.2, 0.4, 0.6),
+    fallback_sampling_topk=0,
+    logprob_threshold=-1.0,
+    no_speech_threshold=0.6,
+)
+```
+
+### Korean operational mask + context
+
+```python
+DecodeOptions(
+    language="ko",
     language_policy="per_window_confident",
     language_override_prob=0.7,
     suppress_cjk_kana=True,
+    context_policy="confidence_gated",
+    max_context_tokens=200,
 )
 ```
 
-### C. Experimental / costly options
+## 4. Not part of this branch's public surface
 
-```python
-DecodeOptions(
-    selection_policy="token_mbr",
-    language_policy="dual_band",
-    dual_language_low_prob=0.4,
-    dual_language_high_prob=0.7,
-    align_tail_trim=True,
-    align_prob_floor=0.3,
-    align_min_run=8,
-)
-```
+These remain research or other-branch concerns unless reintroduced in code and tests:
 
-## 4. Explicitly excluded from generic wrapper
-
-아래는 wrapper 내부 기본 알고리즘이 아니라 caller/pipeline 또는 별도 stage가 소유한다.
-
-- Jamo correction / recurrence canonicalization
-- Domain glossary content / term bank content
-- KenLM corpus build and alpha/topk sweep
-- Dataset evaluation / CER reporting
-- VTLN / ABE / dual-front-end audio witness
-- ROVER / multi-run ensemble runner
-
-wrapper는 메커니즘과 파라미터만 제공한다. 무엇을 sweep할지, 어떤 데이터를 평가할지는 외부 sweep runner가 결정한다.
+- `selection_policy`
+- `fallback_policy`
+- `dual_band`
+- `no_speech_logprob_threshold`
+- `context_policy="always"`
+- token-MBR or longer-within-margin selector modes

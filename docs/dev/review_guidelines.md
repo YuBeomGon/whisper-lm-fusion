@@ -29,10 +29,9 @@
 
 - windowing, silence cut, timestamp seek가 의도한 순서로 연결되는가?
 - prompt 구성, language policy, context carry가 옵션에 따라 예측 가능하게 바뀌는가?
-- N-best 선택, fallback, no-speech gate가 각각 독립적으로 테스트 가능한가?
-- 정책 enum(`selection_policy` / `fallback_policy` / `language_policy` / `context_policy`)이
-  값에 따라 의도한 내부 로직으로 분기하는가?
-- 임계값과 정책이 코드에 숨은 하드코딩이 아니라 `DecodeOptions`로 표면화되어 있는가?
+- N-best 선택, fallback confidence gate, context carry가 각각 독립적으로 테스트 가능한가?
+- `language_policy` / `context_policy`처럼 실제 코드에 남아 있는 정책 값만 문서화했는가?
+- 고정 알고리즘과 sweep 가능한 임계값이 `DecodeOptions` / 문서에서 명확히 구분되는가?
 
 ## 4. LM Fusion 관점
 

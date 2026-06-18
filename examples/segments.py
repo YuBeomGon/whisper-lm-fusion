@@ -4,7 +4,7 @@ Run:  python examples/segments.py path/to/ct2-model path/to/speech.wav
 
 `text` is always present; segments/scores/nbest are populated only when the
 matching return_* flag is set. N-best entries carry their `source`
-(base / dual_language / temperature_fallback) and `language`.
+(base / temperature_fallback) and `language`.
 """
 
 from __future__ import annotations

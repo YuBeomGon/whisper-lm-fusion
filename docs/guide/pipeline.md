@@ -1,129 +1,126 @@
-# Pipeline — 디코딩 동작 설명
+# Pipeline — rewrite/best-phase3-013 decoding flow
 
-`whisper-lm-fusion`의 `transcribe()`가 오디오 한 개를 처리하는 **실제 내부 흐름**과,
-각 단계를 어떤 파라미터로 바꾸는지를 운영자 관점에서 설명한다.
+이 문서는 `rewrite/best-phase3-013` 브랜치의 실제 `transcribe()` 흐름을 설명한다.
+이 브랜치는 `selection_policy`, `fallback_policy`, `dual_band` 같은 실험 enum을
+노출하지 않는다. 검증된 best decoder 규칙을 고정하고, 필요한 임계값과 CT2 generate
+knob만 `DecodeOptions`로 노출한다.
 
-- 파라미터 전체 레퍼런스: [`parameters.md`](parameters.md)
-- sweep용 control surface 계약: [`../research/pipeline_control_surface.md`](../research/pipeline_control_surface.md)
+- 전체 파라미터: [`parameters.md`](parameters.md)
 - 정본 계약/경계: [`../SSOT.md`](../SSOT.md)
-
-> 이 파이프라인은 faster-whisper 복제가 아니라 phase3 self-evolve에서 검증된 전략을
-> 제품형으로 압축한 것이다. 사용자는 코드를 고치지 않고 파라미터로 내부 로직을 조합한다.
+- fusion 운영: [`fusion.md`](fusion.md)
 
 ---
 
-## 1. 한눈에 보는 흐름
-
-`transcribe()`는 긴 오디오를 윈도우 단위로 순회하며, 윈도우마다 아래 단계를 돈다.
+## 1. 전체 흐름
 
 ```
 [전처리, 1회]
-  · 파형 정규화(mono float32) + 프레임 RMS 에너지 계산
-  · suppress_cjk_kana=True면 vocab 스캔으로 CJK/Kana suppress 토큰 1회 구축(캐시)
+  · audio -> mono float32 vector
+  · DecodeOptions merge + CJK/Kana suppress token cache
+  · fusion kwargs resolve
+  · frame RMS energy 계산
 
-[윈도우 루프, seek < len(audio) 동안 반복]
-  1. silence/RMS cut       decide_cut → (cut, silence_cut)
-  2. feature extract       backend.extract_features + use_timestamps 결정
-  3. language policy        _language_decision → primary / secondary 언어
-  4. prompt + context       _build_prompt (언어별 SOT + <|startofprev|> context)
-  5. CT2 generate (N-best)  backend.generate  ← 여기서 LM fusion kwargs 주입
-  6. candidate 생성         make_candidates (text/logprob/degenerate/no_speech)
-  7. selection + gate       hypothesis_from_candidates
-                              = select_candidate(selection_policy) + no-speech drop
-  8. conditional fallback   should_fallback → temperature_fallback로 재디코드
-  9. 후보 재선택            누적 후보 전체로 재선택
- 10. optional align trim     _maybe_align_trim (trigger 충족 시만)
- 11. context update          _update_context (context_policy)
- 12. seek advance            advance_seek (silence_cut/timestamp 기반)
+[윈도우 루프]
+  1. decide_cut              RMS trough 기반 cut / hard window cut
+  2. extract_features         backend-native feature 생성
+  3. language decision        fixed 또는 confident detect_language override
+  4. prompt build             SOT + optional <|startofprev|> context
+  5. base generate            CT2 beam/N-best generate
+  6. candidate normalize      text/logprob/no_speech/degenerate 계산
+  7. fixed N-best select      clean 우선, 같은 class 안에서는 logprob 최대
+  8. fallback climb           실패 window만 beam_size=1 temperature 재디코드
+  9. optional align trim      저신뢰/degenerate tail trim
+ 10. output collect           text/segments/scores/nbest opt-in 기록
+ 11. context update           confident+clean window만 다음 prompt에 carry
+ 12. seek advance             silence cut 또는 마지막 timestamp 기반 전진
 
-[종료] 윈도우별 텍스트를 이어붙여 TranscriptionResult 반환
+[종료]
+  · window text를 공백으로 join해 TranscriptionResult 반환
 ```
 
 ---
 
-## 2. 단계별 상세 + 파라미터 매핑
+## 2. 단계별 설명
 
-### 1) Silence / RMS cut — 어디서 자를지
-프레임 RMS로 윈도우 꼬리의 저에너지(pause) 지점을 찾아 문장 중간 절단을 피한다. VAD 모델은
-쓰지 않는다(가벼운 RMS만).
-- `window_seconds`(30) · `min_advance_seconds`(20) · `silence_percentile`(20) · `timestamp_resolution`(0.02)
-- pause를 못 찾으면 윈도우 끝(`silence_cut=False`)에서 자른다.
+### 2.1 Window cut
 
-### 2) Feature extract
-백엔드가 청크를 log-mel 등 네이티브 feature로 변환. 마지막 청크가 아니고 silence cut도
-아니면 `use_timestamps=True`로 timestamp 토큰을 출력시켜 seek에 활용한다.
+`window_seconds` 길이의 hard window를 기본으로 잡고, full window인 경우
+`min_advance_seconds` 이후 구간에서 RMS가 `silence_percentile` floor 이하인 최저점을 찾는다.
+찾으면 `silence_cut=True`로 그 지점에서 자르고, 못 찾으면 hard window 끝에서 자른다.
 
-### 3) Language policy — 어떤 언어 토큰으로 디코드할지
-- `language_policy="fixed"` (기본): `language`(예 `ko`) 고정.
-- `"per_window_confident"`: `backend.detect_language` posterior가 `language_override_prob`(0.7)
-  이상이면 그 언어로 교체.
-- `"dual_band"`: posterior가 `[dual_language_low_prob, dual_language_high_prob)` 애매 구간이면
-  **primary + 감지 언어 두 갈래로 각각 디코드**해 후보를 한 풀에 합친다.
+### 2.2 Timestamp mode
 
-### 4) Prompt + context
-SOT(`<|lang|><|task|>`) 구성, `context_policy != "off"`면 직전 윈도우 텍스트를
-`<|startofprev|>` 뒤에 `max_context_tokens`(200)까지 붙인다.
+마지막 chunk이거나 silence cut이면 `<|notimestamps|>`를 붙여 clean text mode로 디코드한다.
+full window를 hard cut한 경우에는 timestamp token을 허용하고, 마지막 timestamp를 다음 seek
+전진량으로 사용한다.
 
-### 5) CT2 generate (N-best)
-`backend.generate`로 beam/N-best 디코드. **LM fusion이 켜져 있으면 여기서**
-`lm_fusion_*` kwargs가 함께 들어간다(켜짐 조건은 [`fusion.md`](fusion.md)).
-- `beam_size`(5) · `num_hypotheses`(5) · `patience`(2.0) · `repetition_penalty` · `no_repeat_ngram_size`
-- ⚠️ `num_hypotheses`는 백엔드에서 `beam_size`로 클램프된다(둘 다 5면 무해).
+### 2.3 Language policy
 
-### 6) Candidate 생성
-각 후보를 `(token_ids, text, logprob, degenerate, no_speech_prob, source, language)`로 정규화.
-`degenerate`는 gzip 압축비 > `compression_ratio_threshold`(2.4)로 반복/degenerate 감지.
+- `fixed`: 항상 `language` 토큰을 사용한다.
+- `per_window_confident`: backend `detect_language()` 결과가 기본 언어와 다르고
+  `language_override_prob` 이상일 때만 해당 언어로 바꾼다.
 
-### 7) Selection + gate — 어느 후보를 고를지
-`selection_policy`가 내부 선택 로직을 바꾼다.
-- `"axis_aware"`(기본): degenerate 후보 배제 후 logprob 최대.
-- `"logprob"`: 순수 점수.
-- `"longer_within_margin"`(또는 `prefer_longer_within_margin=True`): best logprob의
-  `score_margin`(0.10) 안이면서 `min_length_ratio_for_longer`(1.05) 이상 긴 clean 후보 채택
-  → deletion 보정.
-- `"token_mbr"`: clean N-best의 토큰 medoid 선택.
-- 이어서 no-speech 게이트: `no_speech_prob`가 높고 `no_speech_logprob_threshold` 미만이면
-  텍스트를 drop(`dropped_no_speech`).
+감지 결과가 없거나 확률이 낮으면 기본 `language`를 유지한다.
 
-### 8) Conditional fallback — 실패 윈도우만 재디코드
-`fallback_policy`가 off가 아니고 선택 후보가 게이트를 못 넘으면, `temperature_fallback`
-(예 `(0.2,0.4,0.6)`) 사다리로 재디코드한다. 매 윈도우가 아니라 **실패한 윈도우만**.
-- 트리거: `off` / `gate_fail` / `low_logprob` / `degenerate` / `always`
-- `fallback_sampling_topk`(0이면 `sampling_topk` 사용)
+### 2.4 Prompt / context
 
-### 9) 후보 재선택
-fallback 후보를 기존 후보와 **합친 전체 풀**에서 7)의 정책으로 다시 고른다.
+Prompt는 `<|startoftranscript|><|lang|><|task|>`로 시작한다. `context_policy`가
+`confidence_gated`이고 직전 window가 confident+clean이면 `<|startofprev|>` 뒤에 최근
+`max_context_tokens`를 붙인다. `context_policy="off"`면 context를 붙이지 않는다.
 
-### 10) Optional align trim
-`align_tail_trim=True`이고 트리거(`align_trigger_low_logprob`/`align_trigger_degenerate`)가
-충족되면, 백엔드 align posterior로 신뢰 낮은 꼬리를 잘라낸다. 백엔드/빌드 미지원 시 no-op.
-- `align_prob_floor`(0.3) · `align_min_run`(8)
+### 2.5 N-best selection
 
-### 11) Context update
-`context_policy`에 따라 다음 윈도우로 넘길 context를 갱신.
-- `"off"`: 안 넘김. `"always"`: emit된 텍스트면 항상 넘김.
-  `"confidence_gated"`(기본): logprob 양호 & 비-degenerate일 때만 넘김(오류 전파 방지).
+CT2 `generate()`에서 받은 전체 N-best를 후보로 만든다. 후보마다 gzip compression ratio를
+계산해 `compression_ratio_threshold`를 넘으면 degenerate로 본다.
 
-### 12) Seek advance
-다음 시작 위치 결정. silence cut이면 cut 지점으로, 아니면 마지막 timestamp 토큰 기반
-적응 전진(`min_advance_seconds` 가드).
+선택 규칙은 고정이다.
 
----
+1. 텍스트가 비어 있는 후보는 제외한다.
+2. non-degenerate 후보가 하나라도 있으면 그 안에서 고른다.
+3. non-degenerate 후보가 없으면 전체 후보에서 고른다.
+4. 선택 pool 안에서는 `logprob`가 가장 높은 후보를 고른다.
 
-## 3. 출력
+### 2.6 Temperature fallback
 
-`TranscriptionResult.text`는 항상. opt-in으로:
-- `return_segments=True` → `.segments` (윈도우별 start/end/logprob/no_speech)
-- `return_scores=True` → `.scores`
-- `return_nbest=True` → `.nbest` (윈도우별 후보 목록, `source`/`language` 포함)
+선택 후보가 confident+clean이면 fallback을 하지 않는다. confident 조건은
+`logprob >= logprob_threshold` 또는 `no_speech_prob >= no_speech_threshold`이고,
+clean 조건은 non-degenerate다.
+
+실패 window에서는 `temperature_fallback` 값을 순서대로 시도한다. 각 rung은
+`beam_size=1`, `num_hypotheses=1`, `sampling_topk=fallback_sampling_topk`로 재디코드한다.
+새 후보는 기존 후보 pool에 누적되고, 매번 같은 N-best 선택 규칙으로 다시 고른다.
+해당 rung 자체가 confident+clean이면 climb을 멈춘다.
+
+### 2.7 Align tail trim
+
+`align_tail_trim=True`이고 선택 후보가 저신뢰 또는 degenerate이면 backend의
+`align_tail_trim()` hook을 호출한다. CT2 backend는 align posterior에서 끝부분의
+저확률 token run을 찾아 자른다. hook이 없거나 trim 조건을 만족하지 않으면 no-op이다.
+
+### 2.8 Context update
+
+다음 window로 context를 넘기는 조건도 고정이다.
+
+- `context_policy="off"`: 항상 reset.
+- `confidence_gated`: token이 있고, `logprob >= logprob_threshold`이며,
+  non-degenerate일 때만 text token을 carry.
+- 실패/degenerate window는 오류 전파를 막기 위해 context를 reset.
+
+### 2.9 Output
+
+`TranscriptionResult.text`는 항상 채워진다. 아래는 요청한 경우에만 채워진다.
+
+- `return_segments=True`: window별 `Segment(text, start, end, logprob, no_speech_prob)`
+- `return_scores=True`: 선택 후보의 window logprob 목록
+- `return_nbest=True`: window별 후보 진단 dict 목록
 
 ---
 
-## 4. 운영 팁
+## 3. 운영 팁
 
-- **기본값 = 보수적 backbone**. 끄면(전 정책 기본) 안정적 baseline. 강한 옵션은 opt-in.
-- 빠른/조밀 발화 deletion이 많으면: `longer_within_margin` + `fallback_policy="gate_fail"`.
-- 무음 hallucination이 많으면: `no_speech_threshold`/`no_speech_logprob_threshold` 조정.
-- 일본어 kana/한자 튐: `suppress_cjk_kana=True`(기본) 유지 — 한글/영문/숫자는 보존.
-- 어떤 조합이 좋은지는 **별도 sweep runner**가 결정(라이브러리 밖). 권장 그룹은
-  [`../research/pipeline_control_surface.md`](../research/pipeline_control_surface.md) §3.
+- byte-for-byte best decoder 비교가 필요하면 `suppress_cjk_kana=False`로 둔다.
+- 빠른 발화에서 deletion/loop가 보이면 `beam_size`, `num_hypotheses`,
+  `temperature_fallback`, `compression_ratio_threshold`를 sweep한다.
+- CJK/Kana 튐이 문제인 한국어 운영에서는 기본 `suppress_cjk_kana=True`를 유지한다.
+- 정책 enum 기반 실험(`selection_policy`, `fallback_policy`, `dual_band`)은 이 브랜치의
+  public surface가 아니다.

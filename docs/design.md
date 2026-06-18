@@ -125,9 +125,8 @@ wrapper의 입력은 **이미 디코딩된 파형**이다. 파일 디코딩·리
 - **호출자(pipeline) 책임**: 파일 I/O, 코덱 디코딩(wav/mp3/...), **리샘플(→16k)**,
   **l/r 채널 분리·선택**, VAD 등 도메인 전처리. 이건 운영·도메인 결정이라 generic wrapper가
   알 필요 없고, 무거운 디코딩 의존성을 라이브러리에 끌어들이지 않기 위함이다.
-- **output**: 기본 `text`. 현재 opt-in 구현은 `segments`(단위: window/segment, 각
-  `text/start/end/logprob/no_speech_prob`)다. `scores` / `nbest`는 config 표면에
-  남아 있으나 공개 동작으로 문서화하려면 구현을 먼저 채워야 한다.
+- **output**: 기본 `text`. opt-in으로 `segments`(window/segment 단위
+  `text/start/end/logprob/no_speech_prob`), `scores`, `nbest`를 채운다.
 - **비범위(현재)**: word-level timestamp(=align 강제 → 로직 결합), 파일 path 입력 편의,
   내부 채널 분리. path 입력은 후속에 optional extra로만 고려한다.
 
@@ -136,7 +135,12 @@ wrapper의 입력은 **이미 디코딩된 파형**이다. 파일 디코딩·리
 
 ## 6. 내부 디코딩 구성
 
-현재 wrapper 코어는 faster-whisper 기본값 복제가 아니라 phase3 self-evolve에서 발견된 전략을 generic control surface로 압축한다. 주요 노브는 `beam_size`, `num_hypotheses`, `selection_policy`, `fallback_policy`, `temperature_fallback`, `language_policy`, `suppress_cjk_kana`, `align_tail_trim`, `context_policy`다. 자세한 sweep 표면은 [`docs/research/pipeline_control_surface.md`](research/pipeline_control_surface.md)를 따른다.
+현재 wrapper 코어는 faster-whisper 기본값 복제가 아니라 `best_transcribe_phase3_013`에서
+검증된 전략을 generic control surface로 압축한다. 주요 노브는 `beam_size`,
+`num_hypotheses`, `temperature_fallback`, `language_policy`, `suppress_cjk_kana`,
+`align_tail_trim`, `context_policy`다. `selection_policy`, `fallback_policy`, `dual_band`
+같은 실험 enum은 이 브랜치의 public surface가 아니다. 자세한 sweep 표면은
+[`docs/research/pipeline_control_surface.md`](research/pipeline_control_surface.md)를 따른다.
 
 현재 wrapper 코어는 아래 단위로 분리되어 있다.
 
